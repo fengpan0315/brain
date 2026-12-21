@@ -1,5 +1,7 @@
 #include <QGLViewer/qglviewer.h>
 
+#include <QOpenGLBuffer>
+#include <QOpenGLShaderProgram>
 #include <QString>
 #include <utility>
 #include <vector>
@@ -69,10 +71,15 @@ private:
   // the vertex colors. Modes mirror the original autoscale choices:
   // 0: [0,1] (default), 1: [-25,15], 2: full range, 3: 1..99 percentile.
   void applyDisplayScale();
-  // Copies row "sample" into electrodeValues_ and refreshes vertexColors_.
+  // Copies row "sample" into electrodeValues_ and refreshes vertexScalars_.
   void setCurrentSample(unsigned int sample);
-  // Recomputes vertexColors_ from the current electrodeValues_ and scale.
+  // Recomputes the per-vertex activation scalars from the current
+  // electrodeValues_ and scale; they are uploaded to the color VBO on the
+  // next draw (see uploadVertexScalars()).
   void updateVertexColors();
+  // Uploads vertexScalars_ into the idle color VBO and flips the front buffer,
+  // mirroring the original's double-buffered ColorVBOID/ColorVBOID2.
+  void uploadVertexScalars();
   // t in [0,1] -> colormap color, linearly interpolated as with a filtered
   // 1D texture clamped to the edge (GL_LINEAR / GL_CLAMP_TO_EDGE).
   void colormapColor(float t, float rgb[3]) const;
@@ -112,7 +119,7 @@ private:
   std::vector<unsigned int> vertexContributionBegin_;
   std::vector<std::pair<unsigned int, float> > vertexContributions_;
 
-  std::vector<float> vertexColors_; // 3 floats per vertex
+  std::vector<float> vertexScalars_; // 1 float per vertex (colormap scalar)
 
   // --- transcript condition averaging ---------------------------------
   struct TranscriptEvent {
@@ -134,5 +141,14 @@ private:
   std::vector<StimPair> stimPairs_;
   int showStimMaps_; // 0 = off, 1 = conditions only, 2 = all (default)
 
-  GLUquadric *quadric_;
+  // --- retained-mode rendering state ----------------------------------
+  QOpenGLBuffer vertexVBO_, normalVBO_; // GL_STATIC_DRAW geometry
+  QOpenGLBuffer indexVBO_;              // GL_STATIC_DRAW triangle indices
+  QOpenGLBuffer colorVBO_[2];           // GL_STREAM_DRAW, double buffered
+  int colorFront_; // colorVBO_ index currently holding the data the GPU reads
+  bool scalarDirty_; // vertexScalars_ changed and still needs an upload
+  QOpenGLShaderProgram *program_; // LAVA_Shader port (NULL if no colormap)
+  GLuint colormapTex_;            // 1D colormap texture
+  int scalarLoc_;                 // "finalColorValue" attribute location
+  GLuint sphereListBase_;         // display list base for electrode spheres
 };

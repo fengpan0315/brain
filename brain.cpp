@@ -6,12 +6,16 @@
 #include <QFile>
 #include <QKeyEvent>
 #include <QMessageBox>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
+#include <QOpenGLShader>
 #include <QRegExp>
 #include <QTextStream>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 
 using namespace std;
@@ -33,6 +37,40 @@ static const float ELECTRODE_RADIUS = 1.0f; // millimeters
 // Default "[Activation Radius]" when the coordinate file does not carry one.
 static const float DEFAULT_ACTIVATION_RADIUS = 8.0f; // millimeters
 
+// Port of the original LAVA shaders (res/LAVA_Shader.vert/.frag). The vertex
+// shader uploads one scalar per vertex (finalColorValue) and looks it up in a
+// 1D colormap texture; the fragment shader reproduces
+//   color * max(0, NdotL) * lightDiffuse + 0.25
+// (the constant comes from the original's shininess==0 specular fallback).
+// Normals are already flipped to face outward in loadCortex(), so unlike the
+// original shader there is no in-shader negation here.
+static const char *LAVA_VERTEX_SHADER =
+    "#version 120\n"
+    "attribute float finalColorValue;\n"
+    "uniform sampler1D Tex1;\n"
+    "varying vec3 vNormal;\n"
+    "varying vec4 vPos;\n"
+    "varying vec4 vColor;\n"
+    "void main() {\n"
+    "    vNormal = gl_NormalMatrix * gl_Normal;\n"
+    "    vPos = gl_ModelViewMatrix * gl_Vertex;\n"
+    "    vColor = texture1D(Tex1, finalColorValue);\n"
+    "    gl_Position = ftransform();\n"
+    "}\n";
+
+static const char *LAVA_FRAGMENT_SHADER =
+    "#version 120\n"
+    "varying vec3 vNormal;\n"
+    "varying vec4 vPos;\n"
+    "varying vec4 vColor;\n"
+    "void main() {\n"
+    "    vec3 n = normalize(vNormal);\n"
+    "    vec3 s = -normalize(vPos.xyz - gl_LightSource[0].position.xyz);\n"
+    "    vec4 diffuse = vColor * max(0.0, dot(n, s)) * gl_LightSource[0].diffuse;\n"
+    "    vec4 specular = vec4(0.25, 0.25, 0.25, 0.0);\n"
+    "    gl_FragColor = diffuse + specular;\n"
+    "}\n";
+
 Viewer::Viewer(const QString &dataDir, QWidget *parent)
     : QGLViewer(parent), modelLoaded_(false), showElectrodes_(true),
       showActivations_(true), activationsLoaded_(false),
@@ -40,7 +78,9 @@ Viewer::Viewer(const QString &dataDir, QWidget *parent)
       samplingRate_(1), sampleIndex_(0), displayMin_(0.0f), displayMax_(1.0f),
       dataMin_(0.0f), dataMax_(1.0f), dataQ1_(0.0f), dataQ99_(1.0f),
       scaleMode_(0), conditionMode_(0), transcriptLoaded_(false),
-      showStimMaps_(2), quadric_(NULL) {
+      showStimMaps_(2), indexVBO_(QOpenGLBuffer::IndexBuffer),
+      colorFront_(0), scalarDirty_(false), program_(NULL), colormapTex_(0),
+      scalarLoc_(-1), sphereListBase_(0) {
   setWindowTitle("brain - cortex, electrodes and activations");
 
   QString errors;
@@ -107,9 +147,82 @@ Viewer::Viewer(const QString &dataDir, QWidget *parent)
 }
 
 void Viewer::init() {
-  quadric_ = gluNewQuadric();
-  gluQuadricDrawStyle(quadric_, GLU_FILL);
-  gluQuadricNormals(quadric_, GLU_SMOOTH);
+  if (!modelLoaded_)
+    return;
+
+  const unsigned int vertexCount = vertices_.size() / 3;
+
+  // --- Retained-mode geometry (uploaded once, as in LAVA_init) ---------
+  vertexVBO_.create();
+  vertexVBO_.setUsagePattern(QOpenGLBuffer::StaticDraw);
+  vertexVBO_.bind();
+  vertexVBO_.allocate(&vertices_[0], vertices_.size() * sizeof(float));
+
+  normalVBO_.create();
+  normalVBO_.setUsagePattern(QOpenGLBuffer::StaticDraw);
+  normalVBO_.bind();
+  normalVBO_.allocate(&normals_[0], normals_.size() * sizeof(float));
+
+  indexVBO_.create();
+  indexVBO_.setUsagePattern(QOpenGLBuffer::StaticDraw);
+  indexVBO_.bind();
+  indexVBO_.allocate(&triangles_[0], triangles_.size() * sizeof(unsigned int));
+
+  for (int i = 0; i < 2; ++i) {
+    colorVBO_[i].create();
+    colorVBO_[i].setUsagePattern(QOpenGLBuffer::StreamDraw);
+    colorVBO_[i].bind();
+    colorVBO_[i].allocate(vertexCount * sizeof(float));
+  }
+  colorFront_ = 0;
+
+  // --- Electrode spheres compiled once into display lists ---------------
+  GLUquadric *quadric = gluNewQuadric();
+  gluQuadricDrawStyle(quadric, GLU_FILL);
+  gluQuadricNormals(quadric, GLU_SMOOTH);
+  sphereListBase_ = glGenLists(static_cast<GLsizei>(electrodes_.size()));
+  for (unsigned int i = 0; i < electrodes_.size(); ++i) {
+    glNewList(sphereListBase_ + i, GL_COMPILE);
+    gluSphere(quadric, ELECTRODE_RADIUS, 15, 10);
+    glEndList();
+  }
+  gluDeleteQuadric(quadric);
+
+  // --- LAVA shader + 1D colormap texture --------------------------------
+  if (!colormap_.empty()) {
+    program_ = new QOpenGLShaderProgram(this);
+    if (!program_->addShaderFromSourceCode(QOpenGLShader::Vertex,
+                                           LAVA_VERTEX_SHADER) ||
+        !program_->addShaderFromSourceCode(QOpenGLShader::Fragment,
+                                           LAVA_FRAGMENT_SHADER) ||
+        !program_->link()) {
+      fprintf(stderr, "brain: shader link failed:\n%s\n",
+              program_->log().toLocal8Bit().constData());
+      delete program_;
+      program_ = NULL;
+    } else {
+      scalarLoc_ = program_->attributeLocation("finalColorValue");
+      if (scalarLoc_ < 0) {
+        fprintf(stderr, "brain: 'finalColorValue' attribute not found\n");
+        delete program_;
+        program_ = NULL;
+      } else {
+        program_->bind();
+        program_->setUniformValue("Tex1", 0);
+        program_->release();
+      }
+    }
+
+    // 1D colormap texture on texture unit 0 (the sampler default).
+    glGenTextures(1, &colormapTex_);
+    glBindTexture(GL_TEXTURE_1D, colormapTex_);
+    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexImage1D(GL_TEXTURE_1D, 0, GL_RGBA,
+                 static_cast<GLsizei>(colormap_.size() / 4), 0, GL_RGBA, GL_FLOAT,
+                 &colormap_[0]);
+  }
 
   if (activationsLoaded_) {
     // Play the activation time series in real time (the period matches the
@@ -150,52 +263,75 @@ void Viewer::draw() {
   glFrontFace(GL_CCW);
 
   // --- Cortex surface -------------------------------------------------
-  // Fixed pipeline equivalent of the LAVA fragment shader:
-  //   color = baseColor * max(0, NdotL) * lightDiffuse + 0.25
-  // The constant term is reproduced with the material emission.
+  // Material for the fixed-pipeline fallback (activation overlay off). When
+  // the overlay is on, the shader ignores it and computes
+  //   color * max(0, NdotL) * lightDiffuse + 0.25
+  // from gl_LightSource[0] itself; the constant term comes from the
+  // shininess==0 specular fallback of the original fragment shader.
   glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, LAVA_NO_LIGHT);
   glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, LAVA_BASE_COLOR);
   glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, LAVA_NO_LIGHT);
   glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, LAVA_CONST_BRIGHTNESS);
 
   // --- Activation overlay ----------------------------------------------
-  // In the original renderer a per-vertex scalar (the weighted sum of the
-  // normalized electrode activations) is uploaded as a shader attribute and
-  // looked up in a 1D colormap texture. The fixed pipeline equivalent is a
-  // per-vertex color array driving GL_COLOR_MATERIAL's diffuse term.
+  // A per-vertex scalar (the weighted sum of the normalized electrode
+  // activations) is uploaded as the shader attribute "finalColorValue" and
+  // looked up in a 1D colormap texture, exactly as in the original
+  // BrainActivationViewer (LAVA_Shader.vert/.frag). When the overlay is off
+  // the cortex falls back to the fixed-pipeline base material.
   const bool colorize = showActivations_ && activationsLoaded_;
-  if (colorize) {
-    glEnable(GL_COLOR_MATERIAL);
-    glColorMaterial(GL_FRONT_AND_BACK, GL_DIFFUSE);
-    glEnableClientState(GL_COLOR_ARRAY);
-    glColorPointer(3, GL_FLOAT, 0, &vertexColors_[0]);
+  if (colorize && program_) {
+    if (scalarDirty_)
+      uploadVertexScalars();
+    program_->bind();
+    // QPainter overlays may leave another texture unit active; pin unit 0
+    // (the unit the "Tex1" sampler reads) before (re)binding the colormap.
+    QOpenGLContext::currentContext()->functions()->glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_1D, colormapTex_);
+    program_->enableAttributeArray(scalarLoc_);
+    colorVBO_[colorFront_].bind();
+    program_->setAttributeBuffer(scalarLoc_, GL_FLOAT, 0, 1, 0);
   }
+
+  vertexVBO_.bind();
+  glVertexPointer(3, GL_FLOAT, 0, 0);
+  normalVBO_.bind();
+  glNormalPointer(GL_FLOAT, 0, 0);
+  indexVBO_.bind();
 
   glEnableClientState(GL_VERTEX_ARRAY);
   glEnableClientState(GL_NORMAL_ARRAY);
-  glVertexPointer(3, GL_FLOAT, 0, &vertices_[0]);
-  glNormalPointer(GL_FLOAT, 0, &normals_[0]);
-  glDrawElements(GL_TRIANGLES, triangles_.size(), GL_UNSIGNED_INT,
-                 &triangles_[0]);
+  glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(triangles_.size()),
+                 GL_UNSIGNED_INT, 0);
   glDisableClientState(GL_NORMAL_ARRAY);
   glDisableClientState(GL_VERTEX_ARRAY);
 
-  if (colorize) {
-    glDisableClientState(GL_COLOR_ARRAY);
-    glDisable(GL_COLOR_MATERIAL);
+  // Unbind the VBOs before any QPainter-based overlay runs (drawColorScale's
+  // drawText). A still-bound element/array buffer makes QPainter's
+  // glDrawElements treat its client index pointer as a VBO offset and crash
+  // the driver; the original fixed-pipeline path never left a VBO bound.
+  QOpenGLFunctions *gl = QOpenGLContext::currentContext()->functions();
+  gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
+  gl->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+
+  if (colorize && program_) {
+    program_->disableAttributeArray(scalarLoc_);
+    program_->release();
     glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
   }
 
   // --- Electrode contacts ---------------------------------------------
   if (showElectrodes_ && !electrodes_.empty()) {
-    // Unlit red dots, as in the original DrawElectrodeSpheres().
+    // Unlit red dots, as in the original DrawElectrodeSpheres(). Each sphere
+    // was compiled into a display list in init(), so only a glCallList is
+    // issued here instead of re-tessellating with gluSphere every frame.
     glDisable(GL_LIGHTING);
     glColor4f(1.0f, 0.0f, 0.0f, 0.75f);
 
     for (unsigned int i = 0; i < electrodes_.size(); ++i) {
       glPushMatrix();
       glTranslatef(electrodes_[i].x, electrodes_[i].y, electrodes_[i].z);
-      gluSphere(quadric_, ELECTRODE_RADIUS, 15, 10);
+      glCallList(sphereListBase_ + i);
       glPopMatrix();
     }
 
@@ -255,10 +391,15 @@ void Viewer::keyPressEvent(QKeyEvent *e) {
       conditionMode_ = (conditionMode_ + 1) % (conditionNames_.size() + 1);
       if (conditionMode_ == 0) {
         setCurrentSample(sampleIndex_);
-        startAnimation();
+        if (!animationIsStarted())
+          startAnimation();
         displayMessage("live playback");
       } else {
-        stopAnimation();
+        // QGLViewer::stopAnimation() does not reset its timer id, so calling it
+        // when the animation is already stopped re-kills a stale id and warns
+        // ("killTimer: timer id is not valid"). Only stop while it is running.
+        if (animationIsStarted())
+          stopAnimation();
         applyConditionAverage(conditionMode_ - 1);
         displayMessage(QString("%1: mean of %2 samples")
                            .arg(conditionNames_[conditionMode_ - 1])
@@ -653,7 +794,7 @@ void Viewer::applyDisplayScale() {
 
   printf("Activation display scale %d: [%.2f, %.2f]\n", scaleMode_,
          displayMin_, displayMax_);
-  if (activationsLoaded_ && !vertexColors_.empty())
+  if (activationsLoaded_ && !vertexScalars_.empty())
     refreshActivationDisplay(); // recompute colors with the new scale
 }
 
@@ -670,27 +811,20 @@ void Viewer::setCurrentSample(unsigned int sample) {
 }
 
 void Viewer::updateVertexColors() {
-  // Port of LAVA_ComputeFinalColor(): every vertex accumulates the
-  // normalized activation of its contributing electrodes, weighted by the
-  // distance falloff; the summed scalar indexes the colormap (clamped to
-  // the colormap edges, as with GL_CLAMP_TO_EDGE).
+  // Port of LAVA_ComputeFinalColor(): every vertex accumulates the normalized
+  // activation of its contributing electrodes, weighted by the distance
+  // falloff. The raw scalar is stored per vertex; the colormap lookup now
+  // happens in the fragment shader via a clamped 1D texture, so no clamping
+  // or interpolation is done here.
   const unsigned int vertexCount = static_cast<unsigned>(vertices_.size() / 3);
-  vertexColors_.assign(3 * vertexCount, 1.0f);
-
-  float base[3];
-  colormapColor(0.0f, base);
-  for (unsigned int v = 0; v < vertexCount; ++v) {
-    vertexColors_[3 * v] = base[0];
-    vertexColors_[3 * v + 1] = base[1];
-    vertexColors_[3 * v + 2] = base[2];
-  }
+  vertexScalars_.assign(vertexCount, 0.0f);
 
   const float range = displayMax_ - displayMin_;
   for (unsigned int v = 0; v < vertexCount; ++v) {
     const unsigned int begin = vertexContributionBegin_[v];
     const unsigned int end = vertexContributionBegin_[v + 1];
     if (begin == end)
-      continue; // out of every electrode radius: plain base color
+      continue; // out of every electrode radius: scalar 0 -> base color
 
     float scalar = 0.0f;
     for (unsigned int k = begin; k < end; ++k) {
@@ -703,13 +837,27 @@ void Viewer::updateVertexColors() {
                                               : 0.0f;
       scalar += ((value - displayMin_) / range) * vertexContributions_[k].second;
     }
-
-    float rgb[3];
-    colormapColor(scalar, rgb);
-    vertexColors_[3 * v] = rgb[0];
-    vertexColors_[3 * v + 1] = rgb[1];
-    vertexColors_[3 * v + 2] = rgb[2];
+    vertexScalars_[v] = scalar;
   }
+
+  scalarDirty_ = true;
+}
+
+void Viewer::uploadVertexScalars() {
+  if (vertexScalars_.empty())
+    return;
+
+  // Double-buffered color VBO: write to the buffer the GPU is not reading and
+  // flip, mirroring the original's ping-pong ColorVBOID/ColorVBOID2.
+  const int back = 1 - colorFront_;
+  colorVBO_[back].bind();
+  void *p = colorVBO_[back].map(QOpenGLBuffer::WriteOnly);
+  if (p) {
+    memcpy(p, &vertexScalars_[0], vertexScalars_.size() * sizeof(float));
+    colorVBO_[back].unmap();
+  }
+  colorFront_ = back;
+  scalarDirty_ = false;
 }
 
 void Viewer::refreshActivationDisplay() {
